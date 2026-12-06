@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -414,6 +413,11 @@ save_dataset = database.save_dataset
 get_user_datasets = database.get_user_datasets
 get_user_cleaning_history = database.get_user_cleaning_history
 save_cleaning_history = database.save_cleaning_history
+# Automatically assign Super Admin
+super_admin_email = database.get_super_admin_email()
+
+if super_admin_email:
+    database.ensure_super_admin(super_admin_email)
 
 initialize_database()
 
@@ -719,10 +723,10 @@ def authentication_page():
 
                 login_type = st.radio(
                     "Account type",
-                    ["User Login", "Admin Login"],
+                    ["User Login", "Admin Login", "Super Admin Login"],
                     horizontal=True,
                     key="login_type"
-                )
+                )   
 
                 email = st.text_input(
                     "Email Address",
@@ -755,11 +759,14 @@ def authentication_page():
 
                         if success:
 
-                            if login_type == "Admin Login" and result[3] != "admin":
-                                st.error("Admin account required.")
+                            if login_type == "Super Admin Login" and result[3] != "super_admin":
+                                st.error("Super Admin account required.")
+
+                            elif login_type == "Admin Login" and result[3] not in ("admin", "super_admin"):
+                                st.error("Admin account required. Please select the correct account type.")
 
                             elif login_type == "User Login" and result[3] != "user":
-                                st.error("Please select Admin Login.")
+                                st.error("Please select the correct account type for your role.")
 
                             else:
 
@@ -854,6 +861,19 @@ if not st.session_state.logged_in:
 
 user = st.session_state.user
 
+# Refresh role from database on every rerun.
+# This ensures a demoted Admin loses Admin access immediately.
+current_role = database.get_user_role(user[2])
+
+if current_role is None:
+    st.session_state.logged_in = False
+    st.session_state.user = None
+    st.rerun()
+
+if current_role != user[3]:
+    user = (user[0], user[1], user[2], current_role)
+    st.session_state.user = user
+
 
 # ==========================================
 # SIDEBAR
@@ -885,7 +905,7 @@ if st.sidebar.button("🚪 Logout", use_container_width=True):
 
 st.sidebar.divider()
 
-if user[3] == "admin":
+if user[3] in ["admin", "super_admin"]:
     menu_options = [
         "Admin Dashboard",
         "User Management",
@@ -928,6 +948,10 @@ st.sidebar.markdown("""
 
 if menu == "Admin Dashboard":
 
+    if user[3] not in ["admin", "super_admin"]:
+        st.error("You do not have permission to access this page.")
+        st.stop()
+
     show_hero(
         "Admin Control Center",
         "Monitor registered users and platform activity.",
@@ -939,12 +963,14 @@ if menu == "Admin Dashboard":
     total_users = len(users)
     normal_users = sum(1 for x in users if x[3] == "user")
     admin_users = sum(1 for x in users if x[3] == "admin")
+    super_admin_users = sum(1 for x in users if x[3] == "super_admin")
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
 
     c1.metric("👥 Total Users", total_users)
     c2.metric("🙋 Normal Users", normal_users)
     c3.metric("🛡️ Admin Users", admin_users)
+    c4.metric("👑 Super Admin", super_admin_users)
 
     st.divider()
     show_section("📊 Registered Users")
@@ -972,9 +998,13 @@ if menu == "Admin Dashboard":
 
 elif menu == "User Management":
 
+    if user[3] not in ["admin", "super_admin"]:
+        st.error("You do not have permission to access this page.")
+        st.stop()
+
     show_hero(
         "User Management",
-        "View and search registered platform users.",
+        "View registered users and manage account roles.",
         "ADMIN WORKSPACE"
     )
 
@@ -987,12 +1017,16 @@ elif menu == "User Management":
             columns=["User ID", "Name", "Email", "Role"]
         )
 
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
 
         c1.metric("👥 Registered Users", len(user_df))
         c2.metric(
             "🛡️ Admin Accounts",
             int((user_df["Role"] == "admin").sum())
+        )
+        c3.metric(
+            "🙋 Normal Users",
+            int((user_df["Role"] == "user").sum())
         )
 
         st.divider()
@@ -1028,6 +1062,105 @@ elif menu == "User Management":
 
             if filtered.empty:
                 st.warning("No matching user found.")
+
+        # Only Super Admin can change account roles.
+        if user[3] == "super_admin":
+
+            st.divider()
+            show_section(
+                "👑 Super Admin Controls",
+                "Only the Super Admin can promote users or remove Admin access."
+            )
+
+            eligible_users = [
+                row for row in users
+                if row[2].strip().lower() != user[2].strip().lower()
+                and row[3] == "user"
+            ]
+
+            admin_users_list = [
+                row for row in users
+                if row[2].strip().lower() != user[2].strip().lower()
+                and row[3] == "admin"
+            ]
+
+            promote_tab, demote_tab = st.tabs([
+                "⬆️ Promote User to Admin",
+                "⬇️ Remove Admin Role"
+            ])
+
+            with promote_tab:
+
+                if eligible_users:
+
+                    promote_options = {
+                        f"{row[1]} ({row[2]})": row[2]
+                        for row in eligible_users
+                    }
+
+                    selected_promote = st.selectbox(
+                        "Select a user",
+                        list(promote_options.keys()),
+                        key="promote_user_select"
+                    )
+
+                    if st.button(
+                        "Make Admin",
+                        type="primary",
+                        use_container_width=True
+                    ):
+
+                        target_email = promote_options[selected_promote]
+
+                        if database.make_admin(
+                            target_email,
+                            performed_by=user[2]
+                        ):
+                            st.success(f"{target_email} is now an Admin.")
+                            st.rerun()
+                        else:
+                            st.error("Could not assign Admin role. Please refresh and try again.")
+
+                else:
+                    st.info("No normal users are available to promote.")
+
+            with demote_tab:
+
+                if admin_users_list:
+
+                    demote_options = {
+                        f"{row[1]} ({row[2]})": row[2]
+                        for row in admin_users_list
+                    }
+
+                    selected_demote = st.selectbox(
+                        "Select an Admin",
+                        list(demote_options.keys()),
+                        key="demote_admin_select"
+                    )
+
+                    if st.button(
+                        "Remove Admin Role",
+                        type="primary",
+                        use_container_width=True
+                    ):
+
+                        target_email = demote_options[selected_demote]
+
+                        if database.remove_admin(
+                            target_email,
+                            performed_by=user[2]
+                        ):
+                            st.success(f"Admin role removed from {target_email}.")
+                            st.rerun()
+                        else:
+                            st.error("Could not remove Admin role. Please refresh and try again.")
+
+                else:
+                    st.info("No Admin accounts are available to demote.")
+
+        else:
+            st.info("You have read-only access to User Management. Only the Super Admin can change roles.")
 
     else:
         st.info("No users available.")
@@ -1519,7 +1652,8 @@ elif menu == "Quick Clean":
             st.dataframe(
                 cleaned.head(100),
                 use_container_width=True
-            )
+
+                            )
 
             st.download_button(
                 "⬇️ Download Quick Cleaned CSV",
@@ -2036,3 +2170,5 @@ elif menu == "Chat Assistant":
 
                 st.session_state.chat_messages = []
                 st.rerun()
+
+

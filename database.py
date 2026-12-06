@@ -3,9 +3,36 @@ import sqlite3
 import hashlib
 import secrets
 import hmac
+import os
 
 
 DATABASE_NAME = "data_cleaner.db"
+
+
+# =====================================
+# SUPER ADMIN SETTINGS
+# =====================================
+
+def get_super_admin_email():
+
+    try:
+        import streamlit as st
+        email = st.secrets.get("SUPER_ADMIN_EMAIL", "")
+    except Exception:
+        email = os.getenv("SUPER_ADMIN_EMAIL", "")
+
+    return str(email).strip().lower()
+
+
+def get_super_admin_password():
+
+    try:
+        import streamlit as st
+        password = st.secrets.get("SUPER_ADMIN_PASSWORD", "")
+    except Exception:
+        password = os.getenv("SUPER_ADMIN_PASSWORD", "")
+
+    return str(password)
 
 
 # =====================================
@@ -48,7 +75,6 @@ def hash_password(password):
 
 def verify_password(password, stored_password):
 
-    # New password verification
     if stored_password.startswith("pbkdf2_sha256$"):
 
         try:
@@ -71,7 +97,7 @@ def verify_password(password, stored_password):
         except (ValueError, TypeError):
             return False
 
-    # Old SHA256 password verification
+    # Old SHA256 password support
     old_hash = hashlib.sha256(
         password.encode("utf-8")
     ).hexdigest()
@@ -94,10 +120,15 @@ def create_users_table():
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
+
                 user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+
                 name TEXT NOT NULL,
+
                 email TEXT UNIQUE NOT NULL,
+
                 password TEXT NOT NULL,
+
                 role TEXT DEFAULT 'user'
             )
         """)
@@ -116,9 +147,13 @@ def create_datasets_table():
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS datasets (
+
                 dataset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+
                 user_id INTEGER NOT NULL,
+
                 file_name TEXT NOT NULL,
+
                 upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
                 FOREIGN KEY (user_id)
@@ -140,11 +175,17 @@ def create_cleaning_history_table():
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS cleaning_history (
+
                 history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+
                 user_id INTEGER NOT NULL,
+
                 dataset_id INTEGER,
+
                 cleaning_score INTEGER,
+
                 rows_removed INTEGER DEFAULT 0,
+
                 cleaning_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
                 FOREIGN KEY (user_id)
@@ -161,11 +202,49 @@ def create_cleaning_history_table():
         conn.close()
 
 
+# =====================================
+# DATABASE MIGRATION
+# =====================================
+
+def migrate_database():
+
+    conn = create_connection()
+
+    try:
+
+        cursor = conn.cursor()
+
+        cursor.execute("PRAGMA table_info(users)")
+
+        columns = [
+            column[1]
+            for column in cursor.fetchall()
+        ]
+
+        if "role" not in columns:
+
+            cursor.execute("""
+                ALTER TABLE users
+                ADD COLUMN role TEXT DEFAULT 'user'
+            """)
+
+        conn.commit()
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# INITIALIZE DATABASE
+# =====================================
+
 def initialize_database():
 
     create_users_table()
     create_datasets_table()
     create_cleaning_history_table()
+
+    migrate_database()
 
     conn = create_connection()
 
@@ -209,7 +288,12 @@ def register_user(name, email, password):
     try:
 
         conn.execute("""
-            INSERT INTO users (name, email, password, role)
+            INSERT INTO users (
+                name,
+                email,
+                password,
+                role
+            )
             VALUES (?, ?, ?, 'user')
         """, (
             name,
@@ -230,6 +314,38 @@ def register_user(name, email, password):
 
 
 # =====================================
+# SUPER ADMIN INITIALIZATION
+# =====================================
+
+def ensure_super_admin(email):
+
+    email = email.strip().lower()
+    configured_email = get_super_admin_email()
+
+    if not configured_email or email != configured_email:
+        return False
+
+    conn = create_connection()
+
+    try:
+
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            UPDATE users
+            SET role = 'super_admin'
+            WHERE email = ?
+        """, (email,))
+
+        conn.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        conn.close()
+
+
+# =====================================
 # USER LOGIN
 # =====================================
 
@@ -244,7 +360,12 @@ def login_user(email, password):
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT user_id, name, email, password, role
+            SELECT
+                user_id,
+                name,
+                email,
+                password,
+                role
             FROM users
             WHERE email = ?
         """, (email,))
@@ -259,7 +380,7 @@ def login_user(email, password):
         if not verify_password(password, stored_password):
             return False, "Invalid email or password!"
 
-        # Upgrade old SHA256 password after successful login
+        # Upgrade old SHA256 password
         if not stored_password.startswith("pbkdf2_sha256$"):
 
             upgraded_password = hash_password(password)
@@ -273,13 +394,29 @@ def login_user(email, password):
                 user[0]
             ))
 
-            conn.commit()
+        # Assign Super Admin only after successful login
+        configured_email = get_super_admin_email()
+
+        if configured_email and email == configured_email:
+
+            cursor.execute("""
+                UPDATE users
+                SET role = 'super_admin'
+                WHERE user_id = ?
+            """, (user[0],))
+
+            role = "super_admin"
+
+        else:
+            role = user[4]
+
+        conn.commit()
 
         user_data = (
             user[0],
             user[1],
             user[2],
-            user[4]
+            role
         )
 
         return True, user_data
@@ -294,6 +431,8 @@ def login_user(email, password):
 
 def check_user(email):
 
+    email = email.strip().lower()
+
     conn = create_connection()
 
     try:
@@ -304,7 +443,7 @@ def check_user(email):
             SELECT email, role
             FROM users
             WHERE email = ?
-        """, (email.strip().lower(),))
+        """, (email,))
 
         return cursor.fetchone()
 
@@ -313,10 +452,56 @@ def check_user(email):
 
 
 # =====================================
-# MAKE ADMIN
+# GET USER ROLE
 # =====================================
 
-def make_admin(email):
+def get_user_role(email):
+
+    result = check_user(email)
+
+    if result:
+        return result[1]
+
+    return None
+
+
+# =====================================
+# CHECK SUPER ADMIN
+# =====================================
+
+def is_super_admin(email):
+
+    email = email.strip().lower()
+
+    configured_email = get_super_admin_email()
+
+    if not configured_email:
+        return False
+
+    if email != configured_email:
+        return False
+
+    return get_user_role(email) == "super_admin"
+
+
+# =====================================
+# MAKE ADMIN
+# SUPER ADMIN ONLY
+# =====================================
+
+def make_admin(email, performed_by=None):
+
+    if not performed_by:
+        return False
+
+    performed_by = performed_by.strip().lower()
+    email = email.strip().lower()
+
+    if not is_super_admin(performed_by):
+        return False
+
+    if email == get_super_admin_email():
+        return False
 
     conn = create_connection()
 
@@ -328,16 +513,52 @@ def make_admin(email):
             UPDATE users
             SET role = 'admin'
             WHERE email = ?
-        """, (email.strip().lower(),))
+            AND role = 'user'
+        """, (email,))
 
         conn.commit()
 
-        if cursor.rowcount > 0:
-            print("Admin role assigned successfully!")
-            return True
+        return cursor.rowcount > 0
 
-        print("User not found!")
+    finally:
+        conn.close()
+
+
+# =====================================
+# REMOVE ADMIN
+# SUPER ADMIN ONLY
+# =====================================
+
+def remove_admin(email, performed_by=None):
+
+    if not performed_by:
         return False
+
+    performed_by = performed_by.strip().lower()
+    email = email.strip().lower()
+
+    if not is_super_admin(performed_by):
+        return False
+
+    if email == get_super_admin_email():
+        return False
+
+    conn = create_connection()
+
+    try:
+
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            UPDATE users
+            SET role = 'user'
+            WHERE email = ?
+            AND role = 'admin'
+        """, (email,))
+
+        conn.commit()
+
+        return cursor.rowcount > 0
 
     finally:
         conn.close()
@@ -379,7 +600,11 @@ def get_all_users():
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT user_id, name, email, role
+            SELECT
+                user_id,
+                name,
+                email,
+                role
             FROM users
             ORDER BY user_id DESC
         """)
@@ -403,7 +628,10 @@ def save_dataset(user_id, file_name):
         cursor = conn.cursor()
 
         cursor.execute("""
-            INSERT INTO datasets (user_id, file_name)
+            INSERT INTO datasets (
+                user_id,
+                file_name
+            )
             VALUES (?, ?)
         """, (
             user_id,
@@ -431,7 +659,10 @@ def get_user_datasets(user_id):
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT dataset_id, file_name, upload_date
+            SELECT
+                dataset_id,
+                file_name,
+                upload_date
             FROM datasets
             WHERE user_id = ?
             ORDER BY dataset_id DESC
