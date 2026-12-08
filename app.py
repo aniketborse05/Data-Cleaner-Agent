@@ -413,13 +413,15 @@ save_dataset = database.save_dataset
 get_user_datasets = database.get_user_datasets
 get_user_cleaning_history = database.get_user_cleaning_history
 save_cleaning_history = database.save_cleaning_history
-# Automatically assign Super Admin
+
+# Initialize all database tables before running any database query.
+initialize_database()
+
+# Automatically assign Super Admin after the users table exists.
 super_admin_email = database.get_super_admin_email()
 
 if super_admin_email:
     database.ensure_super_admin(super_admin_email)
-
-initialize_database()
 
 
 # ==========================================
@@ -463,8 +465,6 @@ def calculate_cleaning_score(df):
     )
 
     return max(0, round((1 - (missing + spaces) / df.size) * 100))
-
-
 # ==========================================
 # PDF REPORT
 # ==========================================
@@ -726,7 +726,7 @@ def authentication_page():
                     ["User Login", "Admin Login", "Super Admin Login"],
                     horizontal=True,
                     key="login_type"
-                )   
+                )
 
                 email = st.text_input(
                     "Email Address",
@@ -822,8 +822,8 @@ def authentication_page():
                     if not name.strip() or not email.strip() or not password:
                         st.warning("Please fill all fields.")
 
-                    elif len(password) < 6:
-                        st.warning("Password must contain at least 6 characters.")
+                    elif len(password) < 8:
+                        st.warning("Password must contain at least 8 characters.")
 
                     elif not re.match(
                         r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
@@ -861,8 +861,6 @@ if not st.session_state.logged_in:
 
 user = st.session_state.user
 
-# Refresh role from database on every rerun.
-# This ensures a demoted Admin loses Admin access immediately.
 current_role = database.get_user_role(user[2])
 
 if current_role is None:
@@ -939,10 +937,7 @@ st.sidebar.markdown("""
         Upload a dataset to unlock your cleaning workspace.
     </div>
 </div>
-""", unsafe_allow_html=True)
-
-
-# ==========================================
+""", unsafe_allow_html=True)# ==========================================
 # ADMIN DASHBOARD
 # ==========================================
 
@@ -1514,8 +1509,7 @@ elif menu == "Data Cleaning":
     else:
         st.warning("Please upload a dataset from Dashboard first.")
 
-
-# ==========================================
+    # ==========================================
 # QUICK CLEAN
 # ==========================================
 
@@ -1652,8 +1646,7 @@ elif menu == "Quick Clean":
             st.dataframe(
                 cleaned.head(100),
                 use_container_width=True
-
-                            )
+            )
 
             st.download_button(
                 "⬇️ Download Quick Cleaned CSV",
@@ -2170,5 +2163,3 @@ elif menu == "Chat Assistant":
 
                 st.session_state.chat_messages = []
                 st.rerun()
-
-

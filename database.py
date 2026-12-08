@@ -1,4 +1,3 @@
-
 import sqlite3
 import hashlib
 import secrets
@@ -319,7 +318,10 @@ def register_user(name, email, password):
 
 def ensure_super_admin(email):
 
-    email = email.strip().lower()
+    # Safety guard: create tables before running UPDATE.
+    initialize_database()
+
+    email = str(email or "").strip().lower()
     configured_email = get_super_admin_email()
 
     if not configured_email or email != configured_email:
