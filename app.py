@@ -1,3 +1,4 @@
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -414,14 +415,30 @@ get_user_datasets = database.get_user_datasets
 get_user_cleaning_history = database.get_user_cleaning_history
 save_cleaning_history = database.save_cleaning_history
 
-# Initialize all database tables before running any database query.
+# The optimized database module uses make_admin/remove_admin and
+# ensure_super_admin. These wrappers preserve the app's existing UI calls.
+def promote_user_to_admin(email):
+    return database.make_admin(email, performed_by=st.session_state.user[2])
+
+
+def demote_admin_to_user(email):
+    return database.remove_admin(email, performed_by=st.session_state.user[2])
+
+
 initialize_database()
 
-# Automatically assign Super Admin after the users table exists.
-super_admin_email = database.get_super_admin_email()
 
-if super_admin_email:
-    database.ensure_super_admin(super_admin_email)
+def get_super_admin_email():
+    """Read the trusted Super Admin email from Streamlit secrets."""
+    try:
+        return str(st.secrets.get("SUPER_ADMIN_EMAIL", "")).strip().lower()
+    except Exception:
+        return ""
+
+
+SUPER_ADMIN_EMAIL = get_super_admin_email()
+if SUPER_ADMIN_EMAIL:
+    database.ensure_super_admin(SUPER_ADMIN_EMAIL)
 
 
 # ==========================================
@@ -465,6 +482,8 @@ def calculate_cleaning_score(df):
     )
 
     return max(0, round((1 - (missing + spaces) / df.size) * 100))
+
+
 # ==========================================
 # PDF REPORT
 # ==========================================
@@ -570,7 +589,9 @@ I can help you explore your dataset:
             break
 
     if matched is not None:
-        series = df[matched]
+        series = df.loc[:, matched]
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
 
         if "unique" in q or "distinct" in q:
             return f"**{matched}** has **{series.nunique()} unique values**."
@@ -760,13 +781,13 @@ def authentication_page():
                         if success:
 
                             if login_type == "Super Admin Login" and result[3] != "super_admin":
-                                st.error("Super Admin account required.")
+                                st.error("This account is not configured as Super Admin.")
 
                             elif login_type == "Admin Login" and result[3] not in ("admin", "super_admin"):
-                                st.error("Admin account required. Please select the correct account type.")
+                                st.error("Admin account required. Ask the Super Admin to grant admin access.")
 
                             elif login_type == "User Login" and result[3] != "user":
-                                st.error("Please select the correct account type for your role.")
+                                st.error("Please select the correct account type.")
 
                             else:
 
@@ -861,13 +882,12 @@ if not st.session_state.logged_in:
 
 user = st.session_state.user
 
+# Refresh permissions from the database on every rerun.
 current_role = database.get_user_role(user[2])
-
 if current_role is None:
     st.session_state.logged_in = False
     st.session_state.user = None
     st.rerun()
-
 if current_role != user[3]:
     user = (user[0], user[1], user[2], current_role)
     st.session_state.user = user
@@ -892,18 +912,25 @@ st.sidebar.markdown("""
 st.sidebar.divider()
 
 st.sidebar.markdown(f"### 👋 {user[1]}")
-st.sidebar.caption(f"{user[3].title()} Account")
+st.sidebar.caption("Super Admin Account" if user[3] == "super_admin" else f"{user[3].title()} Account")
 
 if st.sidebar.button("🚪 Logout", use_container_width=True):
 
     for key, value in defaults.items():
-        st.session_state[key] = value
+        st.session_state[key] = value.copy() if isinstance(value, (list, dict)) else value
+
+    for key in (
+        "login_email", "login_password", "signup_name", "signup_email",
+        "signup_password", "account_choice", "login_type", "main_navigation",
+        "promote_user_select", "demote_admin_select"
+    ):
+        st.session_state.pop(key, None)
 
     st.rerun()
 
 st.sidebar.divider()
 
-if user[3] in ["admin", "super_admin"]:
+if user[3] in ("admin", "super_admin"):
     menu_options = [
         "Admin Dashboard",
         "User Management",
@@ -937,15 +964,14 @@ st.sidebar.markdown("""
         Upload a dataset to unlock your cleaning workspace.
     </div>
 </div>
-""", unsafe_allow_html=True)# ==========================================
+""", unsafe_allow_html=True)
+
+
+# ==========================================
 # ADMIN DASHBOARD
 # ==========================================
 
 if menu == "Admin Dashboard":
-
-    if user[3] not in ["admin", "super_admin"]:
-        st.error("You do not have permission to access this page.")
-        st.stop()
 
     show_hero(
         "Admin Control Center",
@@ -958,14 +984,12 @@ if menu == "Admin Dashboard":
     total_users = len(users)
     normal_users = sum(1 for x in users if x[3] == "user")
     admin_users = sum(1 for x in users if x[3] == "admin")
-    super_admin_users = sum(1 for x in users if x[3] == "super_admin")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
 
     c1.metric("👥 Total Users", total_users)
     c2.metric("🙋 Normal Users", normal_users)
     c3.metric("🛡️ Admin Users", admin_users)
-    c4.metric("👑 Super Admin", super_admin_users)
 
     st.divider()
     show_section("📊 Registered Users")
@@ -993,17 +1017,64 @@ if menu == "Admin Dashboard":
 
 elif menu == "User Management":
 
-    if user[3] not in ["admin", "super_admin"]:
-        st.error("You do not have permission to access this page.")
-        st.stop()
-
     show_hero(
         "User Management",
-        "View registered users and manage account roles.",
+        "View and search registered platform users.",
         "ADMIN WORKSPACE"
     )
 
     users = get_all_users()
+
+    # Only the configured Super Admin can change other users' roles.
+    if user[3] == "super_admin":
+        st.markdown("### 🛡️ Admin Access Management")
+        st.caption("Only the Super Admin can grant or remove Admin access.")
+
+        normal_user_options = [
+            f"{row[1]} ({row[2]})" for row in users if row[3] == "user"
+        ]
+        admin_user_options = [
+            f"{row[1]} ({row[2]})" for row in users if row[3] == "admin"
+        ]
+
+        manage_col1, manage_col2 = st.columns(2)
+
+        with manage_col1:
+            st.markdown("**Promote User to Admin**")
+            if normal_user_options:
+                selected_to_promote = st.selectbox(
+                    "Select a normal user", normal_user_options, key="promote_user_select"
+                )
+                if st.button("Promote to Admin", type="primary", use_container_width=True):
+                    selected_email = selected_to_promote.rsplit("(", 1)[-1].rstrip(")").strip().lower()
+                    if promote_user_to_admin(selected_email):
+                        st.success("User promoted to Admin successfully.")
+                        st.rerun()
+                    else:
+                        st.error("Could not promote this user. Refresh and try again.")
+            else:
+                st.info("No normal users available to promote.")
+
+        with manage_col2:
+            st.markdown("**Remove Admin Access**")
+            if admin_user_options:
+                selected_to_demote = st.selectbox(
+                    "Select an admin", admin_user_options, key="demote_admin_select"
+                )
+                if st.button("Remove Admin Access", use_container_width=True):
+                    selected_email = selected_to_demote.rsplit("(", 1)[-1].rstrip(")").strip().lower()
+                    if demote_admin_to_user(selected_email):
+                        st.success("Admin access removed successfully.")
+                        st.rerun()
+                    else:
+                        st.error("Could not remove admin access. Refresh and try again.")
+            else:
+                st.info("No additional Admin accounts available.")
+
+        st.divider()
+    elif user[3] == "admin":
+        st.info("You have Admin access. Only the Super Admin can manage account roles.")
+        st.divider()
 
     if users:
 
@@ -1012,16 +1083,12 @@ elif menu == "User Management":
             columns=["User ID", "Name", "Email", "Role"]
         )
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
 
         c1.metric("👥 Registered Users", len(user_df))
         c2.metric(
             "🛡️ Admin Accounts",
             int((user_df["Role"] == "admin").sum())
-        )
-        c3.metric(
-            "🙋 Normal Users",
-            int((user_df["Role"] == "user").sum())
         )
 
         st.divider()
@@ -1057,105 +1124,6 @@ elif menu == "User Management":
 
             if filtered.empty:
                 st.warning("No matching user found.")
-
-        # Only Super Admin can change account roles.
-        if user[3] == "super_admin":
-
-            st.divider()
-            show_section(
-                "👑 Super Admin Controls",
-                "Only the Super Admin can promote users or remove Admin access."
-            )
-
-            eligible_users = [
-                row for row in users
-                if row[2].strip().lower() != user[2].strip().lower()
-                and row[3] == "user"
-            ]
-
-            admin_users_list = [
-                row for row in users
-                if row[2].strip().lower() != user[2].strip().lower()
-                and row[3] == "admin"
-            ]
-
-            promote_tab, demote_tab = st.tabs([
-                "⬆️ Promote User to Admin",
-                "⬇️ Remove Admin Role"
-            ])
-
-            with promote_tab:
-
-                if eligible_users:
-
-                    promote_options = {
-                        f"{row[1]} ({row[2]})": row[2]
-                        for row in eligible_users
-                    }
-
-                    selected_promote = st.selectbox(
-                        "Select a user",
-                        list(promote_options.keys()),
-                        key="promote_user_select"
-                    )
-
-                    if st.button(
-                        "Make Admin",
-                        type="primary",
-                        use_container_width=True
-                    ):
-
-                        target_email = promote_options[selected_promote]
-
-                        if database.make_admin(
-                            target_email,
-                            performed_by=user[2]
-                        ):
-                            st.success(f"{target_email} is now an Admin.")
-                            st.rerun()
-                        else:
-                            st.error("Could not assign Admin role. Please refresh and try again.")
-
-                else:
-                    st.info("No normal users are available to promote.")
-
-            with demote_tab:
-
-                if admin_users_list:
-
-                    demote_options = {
-                        f"{row[1]} ({row[2]})": row[2]
-                        for row in admin_users_list
-                    }
-
-                    selected_demote = st.selectbox(
-                        "Select an Admin",
-                        list(demote_options.keys()),
-                        key="demote_admin_select"
-                    )
-
-                    if st.button(
-                        "Remove Admin Role",
-                        type="primary",
-                        use_container_width=True
-                    ):
-
-                        target_email = demote_options[selected_demote]
-
-                        if database.remove_admin(
-                            target_email,
-                            performed_by=user[2]
-                        ):
-                            st.success(f"Admin role removed from {target_email}.")
-                            st.rerun()
-                        else:
-                            st.error("Could not remove Admin role. Please refresh and try again.")
-
-                else:
-                    st.info("No Admin accounts are available to demote.")
-
-        else:
-            st.info("You have read-only access to User Management. Only the Super Admin can change roles.")
 
     else:
         st.info("No users available.")
@@ -1390,8 +1358,12 @@ elif menu == "Data Cleaning":
                             lambda x: x.strip() if isinstance(x, str) else x
                         )
 
-                if clean_names:
+                # Keep selected columns connected to their original names even
+                # when column names are cleaned before date/text operations.
+                selected_date_names = list(date_columns)
+                selected_text_names = list(standardize_columns)
 
+                if clean_names:
                     cleaned.columns = (
                         cleaned.columns.astype(str)
                         .str.strip()
@@ -1404,21 +1376,19 @@ elif menu == "Data Cleaning":
                 if remove_duplicates:
                     cleaned = cleaned.drop_duplicates()
 
-                for col in date_columns:
+                def cleaned_column_name(name):
+                    return re.sub(r"\s+", "_", str(name).strip()) if clean_names else name
 
+                for original_col in selected_date_names:
+                    col = cleaned_column_name(original_col)
                     if col in cleaned.columns:
-
                         cleaned[col] = pd.to_datetime(
-                            cleaned[col],
-                            format="mixed",
-                            errors="coerce",
-                            dayfirst=True
+                            cleaned[col], format="mixed", errors="coerce", dayfirst=True
                         )
 
-                for col in standardize_columns:
-
+                for original_col in selected_text_names:
+                    col = cleaned_column_name(original_col)
                     if col in cleaned.columns:
-
                         cleaned[col] = cleaned[col].map(
                             lambda x: x.title() if isinstance(x, str) else x
                         )
@@ -1509,7 +1479,8 @@ elif menu == "Data Cleaning":
     else:
         st.warning("Please upload a dataset from Dashboard first.")
 
-    # ==========================================
+
+# ==========================================
 # QUICK CLEAN
 # ==========================================
 
@@ -1973,16 +1944,23 @@ elif menu == "Reports":
         show_section("🔎 Duplicate Column Detection")
 
         duplicate_columns = []
+        # Hash each column once, then verify equality inside matching groups.
+        # Verification avoids treating a hash collision as a duplicate.
+        column_groups = {}
+        for position in range(original.shape[1]):
+            series = original.iloc[:, position]
+            try:
+                fingerprint = int(pd.util.hash_pandas_object(series, index=False).sum())
+            except Exception:
+                fingerprint = hash(tuple(map(repr, series.tolist())))
+            column_groups.setdefault(fingerprint, []).append(position)
 
-        for i in range(len(original.columns)):
-
-            for j in range(i + 1, len(original.columns)):
-
-                if original.iloc[:, i].equals(original.iloc[:, j]):
-
-                    duplicate_columns.append(
-                        (original.columns[i], original.columns[j])
-                    )
+        for positions in column_groups.values():
+            if len(positions) > 1:
+                for offset, i in enumerate(positions):
+                    for j in positions[offset + 1:]:
+                        if original.iloc[:, i].equals(original.iloc[:, j]):
+                            duplicate_columns.append((original.columns[i], original.columns[j]))
 
         if duplicate_columns:
 
